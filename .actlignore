@@ -1,4 +1,13 @@
-# Keep the DevSpace initial scan fast: these two dirs are ~22 GiB of the repo
-# and are not needed for CUDA build / test / bench / profile work on the pod.
-experiments/
+# Keep the DevSpace initial scan fast. This worktree exists to run the match3
+# experiment, so experiments/ must sync -- only the heavy, unrelated subtrees
+# are excluded. (The parent tree's .actlignore drops experiments/ wholesale,
+# which would strip out the very code this pod is for.)
+experiments/recogs/exp/
+experiments/compositional/losslogs/
 myenv/
+build/
+profiling_reports/
+
+# The nfs-shared home PVC rejects ':' in filenames, and one such file fails the
+# whole initial sync (102 legacy profiling_reports artifacts have them).
+*:*

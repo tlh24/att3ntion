@@ -5,6 +5,16 @@ import math
 from att3ntion._autograd import QuickGELU
 
 
+def _attn_compute_dtype(x):
+	"""Precision the attention math runs in.
+
+	bf16/fp16 inputs are upcast: a softmax over N^3 logits loses too much in
+	half precision. fp64 inputs are left alone so the module can be dropped
+	into a double-precision harness.
+	"""
+	return x if x.dtype == torch.float64 else x.float()
+
+
 def _normalize_self_attn_mask(mask, batch_size, ntok, device):
 	if mask is None:
 		return None
@@ -37,11 +47,15 @@ class _HypergraphAttentionNaive(nn.Module):
 			self, d_model, n_heads, dropout_rate=0,
 			head_subspaces=False,
 			scatter=False,
+			single_gather=False,
 			qrs_bias=False,
 			value_bias=False,
 			out_bias=False,
 			**kwargs):
 		super().__init__()
+
+		if single_gather and scatter:
+			raise ValueError("single_gather and scatter are mutually exclusive")
 
 		self.d_model = d_model
 		self.n_heads = n_heads
@@ -52,6 +66,7 @@ class _HypergraphAttentionNaive(nn.Module):
 		self.head_subspaces = head_subspaces
 		self.d_val = self.d_head*1
 		self.scatter = scatter
+		self.single_gather = single_gather
 
 		self.Wq = nn.Linear(d_model, self.d_head*n_heads, bias=qrs_bias, **kwargs)
 		self.Wr = nn.Linear(d_model, self.d_head*n_heads, bias=qrs_bias, **kwargs)
@@ -62,8 +77,6 @@ class _HypergraphAttentionNaive(nn.Module):
 		self.Wv_r = nn.Linear(d_model, self.d_val*n_heads*value_proj_multiplier, bias=value_bias, **kwargs)
 		self.Wv_s = nn.Linear(d_model, self.d_val*n_heads*value_proj_multiplier, bias=value_bias, **kwargs)
 
-		self.Wo = nn.Linear(self.d_model, d_model, bias=out_bias, **kwargs)
-
 		self.Wo = nn.Linear(self.d_model, d_model, bias=True, **kwargs)
 
 		self.dropout = nn.Dropout(dropout_rate)
@@ -71,7 +84,7 @@ class _HypergraphAttentionNaive(nn.Module):
 
 	def forward(self, x, rotary_emb, mask=None):
 		out_dtype = x.dtype
-		x = x.float()
+		x = _attn_compute_dtype(x)
 		batch_size, ntok, d_model = x.shape
 
 		if rotary_emb is not None:
@@ -102,38 +115,31 @@ class _HypergraphAttentionNaive(nn.Module):
 		dot_product = torch.einsum('bhid,bhjd,bhkd->bhijk', Q, R, S)
 		dot_product = dot_product / (math.sqrt(self.d_head))
 
-		dot_product_q = dot_product.flatten(3, 4) # BHI(JK)
-		dot_product_r = dot_product.permute(0, 1, 3, 2, 4).flatten(3, 4) # BHJ(IK)
-		dot_product_s = dot_product.permute(0, 1, 4, 2, 3).flatten(3, 4) # BHK(IJ)
-
+		mask = _normalize_self_attn_mask(mask, batch_size, ntok, x.device)
+		invalid3 = None
 		if mask is not None:
-			if mask.ndim == 2:
-				mask = mask[None,:,:]
-			assert(mask.ndim == 3)
 			valid3 = (mask[:,:,:,None] & mask[:,:,None,:]).flatten(2, 3)
 			invalid3 = ~(valid3[:,None,:,:])
-			dot_product_q = dot_product_q.masked_fill(invalid3, float('-inf'))
-			dot_product_r = dot_product_r.masked_fill(invalid3, float('-inf'))
-			dot_product_s = dot_product_s.masked_fill(invalid3, float('-inf'))
 
-		Aq = torch.softmax(dot_product_q, dim=-1).reshape(dot_product.shape)
-		Aq = torch.nan_to_num(Aq, nan=0.0)
+		def normalize(logits5, permute_in, permute_out):
+			# softmax over the two non-leading roles, then restore BHIJK order
+			logits = logits5.permute(*permute_in).flatten(3, 4)
+			if invalid3 is not None:
+				logits = logits.masked_fill(invalid3, float('-inf'))
+			A = torch.softmax(logits, dim=-1).reshape(dot_product.shape)
+			return torch.nan_to_num(A.permute(*permute_out), nan=0.0)
 
-		Ar = torch.softmax(dot_product_r, dim=-1).reshape(dot_product.shape)
-		Ar = Ar.permute(0, 1, 3, 2, 4)
-		Ar = torch.nan_to_num(Ar, nan=0.0)
+		ident = (0, 1, 2, 3, 4)
+		Aq = normalize(dot_product, ident, ident)
+		Y_q = self.gelu(torch.einsum('bhijk,bhjd,bhkd->bhid', Aq, Vr, Vs))
+		y = Y_q
 
-		As = torch.softmax(dot_product_s, dim=-1).reshape(dot_product.shape)
-		As = As.permute(0, 1, 3, 4, 2)
-		As = torch.nan_to_num(As, nan=0.0)
-
-		Y_q = torch.einsum('bhijk,bhjd,bhkd->bhid', Aq, Vr, Vs)
-		Y_r = torch.einsum('bhijk,bhid,bhkd->bhjd', Ar, Vq, Vs)
-		Y_s = torch.einsum('bhijk,bhid,bhjd->bhkd', As, Vq, Vr)
-		Y_q = self.gelu(Y_q)
-		Y_r = self.gelu(Y_r)
-		Y_s = self.gelu(Y_s)
-		y = Y_q + Y_r + Y_s
+		if not self.single_gather:
+			Ar = normalize(dot_product, (0, 1, 3, 2, 4), (0, 1, 3, 2, 4))
+			As = normalize(dot_product, (0, 1, 4, 2, 3), (0, 1, 3, 4, 2))
+			Y_r = self.gelu(torch.einsum('bhijk,bhid,bhkd->bhjd', Ar, Vq, Vs))
+			Y_s = self.gelu(torch.einsum('bhijk,bhid,bhjd->bhkd', As, Vq, Vr))
+			y = y + Y_r + Y_s
 
 		if self.scatter:
 			Y_q_ = torch.einsum('bhijk,bhjd,bhijk,bhkd->bhid', Ar, Vr_, As, Vs_)
@@ -153,15 +159,20 @@ class _HypergraphAttentionNaive(nn.Module):
 
 	def calcFlops(self, x):
 		bs, ntok, d_model = x.shape
+		n3 = bs * self.n_heads * ntok**3
 		f = 0.0
-		f += 3 * bs * ntok * d_model**2 * self.n_heads*d_model
-		f += 3 * bs * ntok * d_model**2 * self.n_heads*d_model*2
-		f += bs * self.n_heads * ntok**3 * d_model * 2
-		f += bs * self.n_heads * ntok**3 * 2 * 3
-		f += bs * self.n_heads * ntok**3 * d_model * 3
-		f += bs * self.n_heads * ntok**3 * d_model * 3 * 3
-		f += bs * self.n_heads * ntok * d_model * (6 + 6)
-		f += bs * self.n_heads * ntok * d_model**2
+		ng = 1 if self.single_gather else 3
+		f += 6 * 2 * bs * ntok * d_model * self.d_head * self.n_heads
+		f += 3 * n3 * self.d_head
+		f += n3
+		f += ng * 5 * n3
+		f += ng * 3 * n3 * self.d_val
+		f += ng * 6 * bs * ntok * self.n_heads * self.d_val
+		if self.scatter:
+			f += 3 * 2 * bs * ntok * d_model * self.d_val * self.n_heads
+			f += 3 * 4 * n3 * self.d_val
+			f += 3 * 6 * bs * ntok * self.n_heads * self.d_val
+		f += 2 * bs * ntok * d_model * d_model
 		return f
 
 
@@ -169,7 +180,7 @@ class PolyAttention(nn.Module):
 	SUPPORTED_POLYNOMIALS = ("tree", "strassen", "tensor")
 
 	def __init__(self, d_model, n_heads, dropout_rate=0, head_subspaces=False,
-		polynomial="tree", **kwargs):
+		polynomial="tree", n_ensemble=1, **kwargs):
 		super().__init__()
 
 		if polynomial not in self.SUPPORTED_POLYNOMIALS:
@@ -186,13 +197,15 @@ class PolyAttention(nn.Module):
 			self.d_head = d_model
 		self.head_subspaces = head_subspaces
 		self.d_val = self.d_head
+		self.n_ensemble = n_ensemble
+		n_slots = n_heads * n_ensemble
 
-		self.Wq = nn.Linear(d_model, self.d_head * n_heads, bias=False, **kwargs)
-		self.Wr = nn.Linear(d_model, self.d_head * n_heads, bias=False, **kwargs)
-		self.Ws = nn.Linear(d_model, self.d_head * n_heads, bias=False, **kwargs)
+		self.Wq = nn.Linear(d_model, self.d_head * n_slots, bias=False, **kwargs)
+		self.Wr = nn.Linear(d_model, self.d_head * n_slots, bias=False, **kwargs)
+		self.Ws = nn.Linear(d_model, self.d_head * n_slots, bias=False, **kwargs)
 
-		self.Wv_r = nn.Linear(d_model, self.d_val * n_heads, bias=True, **kwargs)
-		self.Wv_s = nn.Linear(d_model, self.d_val * n_heads, bias=True, **kwargs)
+		self.Wv_r = nn.Linear(d_model, self.d_val * n_slots, bias=True, **kwargs)
+		self.Wv_s = nn.Linear(d_model, self.d_val * n_slots, bias=True, **kwargs)
 
 		self.Wo = nn.Linear(self.d_model, d_model, bias=True, **kwargs)
 
@@ -217,7 +230,7 @@ class PolyAttention(nn.Module):
 
 	def forward(self, x, rotary_emb, mask=None):
 		out_dtype = x.dtype
-		x = x.float()
+		x = _attn_compute_dtype(x)
 		batch_size, ntok, d_model = x.shape
 
 		if rotary_emb is not None:
@@ -232,11 +245,12 @@ class PolyAttention(nn.Module):
 		Vr = self.Wv_r(x)
 		Vs = self.Wv_s(x)
 
-		Q = Q.reshape(batch_size, ntok, self.n_heads, self.d_head).permute(0, 2, 1, 3)
-		R = R.reshape(batch_size, ntok, self.n_heads, self.d_head).permute(0, 2, 1, 3)
-		S = S.reshape(batch_size, ntok, self.n_heads, self.d_head).permute(0, 2, 1, 3)
-		Vr = Vr.reshape(batch_size, ntok, self.n_heads, self.d_val).permute(0, 2, 1, 3)
-		Vs = Vs.reshape(batch_size, ntok, self.n_heads, self.d_val).permute(0, 2, 1, 3)
+		n_slots = self.n_heads * self.n_ensemble
+		Q = Q.reshape(batch_size, ntok, n_slots, self.d_head).permute(0, 2, 1, 3)
+		R = R.reshape(batch_size, ntok, n_slots, self.d_head).permute(0, 2, 1, 3)
+		S = S.reshape(batch_size, ntok, n_slots, self.d_head).permute(0, 2, 1, 3)
+		Vr = Vr.reshape(batch_size, ntok, n_slots, self.d_val).permute(0, 2, 1, 3)
+		Vs = Vs.reshape(batch_size, ntok, n_slots, self.d_val).permute(0, 2, 1, 3)
 
 		logits = self._compute_logits(Q, R, S)
 		flat_logits = logits.flatten(3, 4)
@@ -254,7 +268,8 @@ class PolyAttention(nn.Module):
 		Y = self.gelu(Y)
 
 		if self.head_subspaces:
-			y = Y.permute(0, 2, 1, 3).reshape(batch_size, ntok, self.d_model)
+			y = Y.permute(0, 2, 1, 3).reshape(
+				batch_size, ntok, self.n_ensemble, self.d_model).sum(dim=2)
 		else:
 			y = Y.permute(0, 2, 1, 3).sum(dim=2).squeeze()
 		y = self.Wo(y)
@@ -262,20 +277,24 @@ class PolyAttention(nn.Module):
 
 	def calcFlops(self, x):
 		bs, ntok, d_model = x.shape
+		n_slots = self.n_heads * self.n_ensemble
+		n3 = bs * n_slots * ntok**3
 		f = 0.0
-		f += 3 * bs * ntok * d_model * self.n_heads * self.d_head * 2
-		f += 2 * bs * ntok * d_model * self.n_heads * self.d_val * 2
+		f += 3 * 2 * bs * ntok * d_model * self.d_head * n_slots
+		f += 2 * 2 * bs * ntok * d_model * self.d_val * n_slots
 		if self.polynomial == "tree":
-			f += 2 * 2 * bs * self.n_heads * ntok * ntok * self.d_head
-			f += bs * self.n_heads * ntok**3 * 2
+			f += 2 * 2 * bs * n_slots * ntok * ntok * self.d_head
+			f += n3 * 2
 		elif self.polynomial == "strassen":
-			f += 3 * 2 * bs * self.n_heads * ntok * ntok * self.d_head
-			f += bs * self.n_heads * ntok**3 * 3
+			f += 3 * 2 * bs * n_slots * ntok * ntok * self.d_head
+			f += n3 * 3
 		elif self.polynomial == "tensor":
-			f += bs * self.n_heads * ntok**3 * self.d_head * 3
-		f += bs * self.n_heads * ntok**3 * 3
-		f += bs * self.n_heads * ntok**3 * self.d_val * 3
-		f += bs * ntok * self.d_model * self.d_model * 2
+			f += 3 * n3 * self.d_head
+		f += n3
+		f += 5 * n3
+		f += 3 * n3 * self.d_val
+		f += 6 * bs * ntok * n_slots * self.d_val
+		f += 2 * bs * ntok * d_model * d_model
 		return f
 
 
@@ -311,7 +330,7 @@ class _GraphAttentionNaive(nn.Module):
 
 	def forward(self, x, rotary_emb, mask=None):
 		out_dtype = x.dtype
-		x = x.float()
+		x = _attn_compute_dtype(x)
 		batch_size, ntok, d_model = x.shape
 
 		if rotary_emb is not None:
@@ -328,9 +347,10 @@ class _GraphAttentionNaive(nn.Module):
 		V = V.reshape(batch_size, ntok, self.n_heads, self.d_head).permute(0, 2, 1, 3)
 
 		A = torch.einsum('bhid,bhjd->bhij', Q, K)
+		A = A / math.sqrt(self.d_head)
+		mask = _normalize_self_attn_mask(mask, batch_size, ntok, x.device)
 		if mask is not None:
-			mask = mask[:,None,:,:] # unsqueeze head dimension
-			invalid = ~mask
+			invalid = ~mask[:,None,:,:] # unsqueeze head dimension
 			A = A.masked_fill(invalid, -torch.inf)
 		A = torch.softmax(A, dim=-1)
 		A = torch.nan_to_num(A, nan=0.0) # needed if all positions of mask are False
@@ -347,13 +367,14 @@ class _GraphAttentionNaive(nn.Module):
 
 	def calcFlops(self, x):
 		bs, ntok, d_model = x.shape
+		n2 = bs * self.n_heads * ntok**2
 		f = 0.0
-		f += 3 * bs * ntok * d_model**2 * self.n_heads*d_model
-		f += bs * self.n_heads * ntok**2 * d_model
-		f += bs * self.n_heads * ntok**2 * 2
-		f += bs * self.n_heads * ntok * d_model**2 * 2
-		f += bs * self.n_heads * ntok * d_model * (2 + 6)
-		f += bs * ntok * d_model**2
+		f += 3 * 2 * bs * ntok * d_model * self.d_head * self.n_heads
+		f += 2 * n2 * self.d_head
+		f += 5 * n2
+		f += 2 * n2 * self.d_val
+		f += 6 * bs * ntok * self.n_heads * self.d_val
+		f += 2 * bs * ntok * d_model * d_model
 		return f
 
 

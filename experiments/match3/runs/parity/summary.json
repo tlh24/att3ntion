@@ -1,0 +1,93 @@
+[
+  {
+    "tag": "smarter",
+    "label": "Strassen (paper)",
+    "n": 8,
+    "paper_metric": 80.2065917584579,
+    "params": 149249,
+    "attn_params": 81920,
+    "final_val": "80.03 / 80.04\u00b10.52 [78.68, 80.93]",
+    "best_val": "80.26 / 80.24\u00b10.54 [78.76, 81.17]",
+    "test": "71.96 / 71.75\u00b10.49 [70.43, 72.62]",
+    "test_above": "75.11 / 75.18\u00b10.39 [74.52, 76.39]",
+    "median_train_seconds": 640.6953046679846
+  },
+  {
+    "tag": "third_order",
+    "label": "third-order (paper)",
+    "n": 8,
+    "paper_metric": 80.47981412273799,
+    "params": 149249,
+    "attn_params": 81920,
+    "final_val": "80.22 / 80.71\u00b10.94 [79.38, 83.47]",
+    "best_val": "80.52 / 80.92\u00b11.01 [79.38, 83.76]",
+    "test": "71.72 / 73.05\u00b11.92 [70.76, 78.58]",
+    "test_above": "75.26 / 76.21\u00b11.61 [74.55, 81.34]",
+    "median_train_seconds": 776.5722900237888
+  },
+  {
+    "tag": "standard",
+    "label": "standard (paper)",
+    "n": 8,
+    "paper_metric": 72.97557287568844,
+    "params": 116481,
+    "attn_params": 49152,
+    "final_val": "72.85 / 72.96\u00b10.28 [72.58, 73.81]",
+    "best_val": "73.09 / 73.17\u00b10.28 [72.58, 73.99]",
+    "test": "67.42 / 67.39\u00b10.37 [66.51, 68.09]",
+    "test_above": "70.11 / 70.20\u00b10.39 [69.67, 71.15]",
+    "median_train_seconds": 277.0317778594326
+  },
+  {
+    "tag": "att3_hypergraph",
+    "label": "hypergraph  Yq+Yr+Ys",
+    "n": 8,
+    "paper_metric": 85.63292928796224,
+    "params": 182145,
+    "attn_params": 114816,
+    "final_val": "85.62 / 85.57\u00b10.37 [84.49, 86.16]",
+    "best_val": "85.77 / 85.79\u00b10.33 [84.82, 86.40]",
+    "test": "74.08 / 74.01\u00b10.29 [73.24, 74.44]",
+    "test_above": "77.78 / 77.86\u00b10.26 [77.46, 78.54]",
+    "median_train_seconds": 1510.0336373308674
+  },
+  {
+    "tag": "att3_hypergraph_1g",
+    "label": "hypergraph  Yq only",
+    "n": 8,
+    "paper_metric": 81.76417437057435,
+    "params": 182145,
+    "attn_params": 114816,
+    "final_val": "81.72 / 81.36\u00b10.63 [79.52, 82.11]",
+    "best_val": "82.03 / 81.80\u00b10.46 [80.66, 82.73]",
+    "test": "72.09 / 72.41\u00b10.57 [71.62, 74.25]",
+    "test_above": "75.72 / 75.60\u00b10.56 [74.36, 76.90]",
+    "median_train_seconds": 764.3403043613653
+  },
+  {
+    "tag": "att3_tensor",
+    "label": "tensor (att3ntion)",
+    "n": 8,
+    "paper_metric": 81.47435582218725,
+    "params": 166017,
+    "attn_params": 98688,
+    "final_val": "81.20 / 81.39\u00b10.78 [79.90, 83.13]",
+    "best_val": "81.65 / 81.81\u00b10.77 [80.48, 83.69]",
+    "test": "72.56 / 72.90\u00b10.75 [71.77, 74.71]",
+    "test_above": "75.97 / 76.41\u00b10.96 [74.44, 78.94]",
+    "median_train_seconds": 764.9531949253869
+  },
+  {
+    "tag": "att3_strassen",
+    "label": "Strassen (att3ntion)",
+    "n": 8,
+    "paper_metric": 80.63932189221086,
+    "params": 166017,
+    "attn_params": 98688,
+    "final_val": "80.36 / 80.35\u00b10.57 [78.65, 81.51]",
+    "best_val": "80.74 / 80.73\u00b10.57 [79.09, 81.89]",
+    "test": "72.33 / 72.40\u00b10.46 [71.49, 73.56]",
+    "test_above": "75.89 / 75.70\u00b10.45 [74.61, 76.53]",
+    "median_train_seconds": 669.3092997114873
+  }
+]
